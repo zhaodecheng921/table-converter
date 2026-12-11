@@ -198,6 +198,7 @@ const FIELD_DEFS=[
   {key:"supplier",label:"供应商",     def:["供应商匹配","供应商名称","供应商","厂家","厂商"]},
   {key:"store",   label:"店铺",       def:["店铺名称","店铺名","店铺","账号","账户"]},
   {key:"market",  label:"站点/国家",  def:["站点","国家","市场","商城","区域"]},
+  {key:"channel", label:"渠道",       def:["销售平台","渠道","销售渠道","平台"]},
   {key:"qty",     label:"数量",       def:["客诉数量","退货数量","客诉数","退货数","不良数","销量","销售量","订单量","出库数量","件数","数量"]},
   {key:"amount",  label:"销售额",     def:["销售额","销售收入","营收","GMV","金额","退款金额","总额"]},
   {key:"price",   label:"单价",       def:["单价","均价","售价","采购价"]},
@@ -255,6 +256,29 @@ const BUILTIN_PROFILES={
     part:["客诉部件","部件","零件","组件"],
     duty:["责任归属","责任划分","责任方","责任"],
     days:["客诉天数","使用天数","间隔天数"]
+  },
+  /* 销量模版：外贸/线下渠道采购业绩表。型号从物料描述派生(W-)，销量取整，月份取过帐日期 */
+  "销量模版":{
+    _kind:"purchase",
+    _columns:[
+      {key:"month",label:"月份"},{key:"channel",label:"渠道"},{key:"ue",label:"型号"},
+      {key:"sku",label:"物料(SAP号)"},{key:"supplier",label:"供应商名称"},{key:"qty",label:"销量"}
+    ],
+    month:["过帐日期","过账日期","过帐时间","月份","日期","统计月份"],
+    channel:["销售平台","渠道","销售渠道","平台"],
+    ue:["物料描述","商品描述","产品名称","型号","产品型号"],
+    sku:["物料","物料号","SAP号","物料编码","SAP编码","编码","SKU"],
+    supplier:["供应商名称","供应商","厂家","厂商"],
+    qty:["数量","销量","销售量","件数","收货数量"],
+    store:["店铺名称","店铺"],
+    market:["站点","国家","市场","区域"],
+    amount:["销售额","金额","总额"],
+    price:["单价","均价","售价"],
+    defect:["缺陷名称","问题大类","缺陷"],
+    point:["问题描述","问题点"],
+    part:["部件","零件"],
+    duty:["责任归属","责任划分"],
+    days:["使用天数"]
   }
 };
 
@@ -269,6 +293,7 @@ function cloneProfile(p){
   const o={};
   ALL_FIELDS.forEach(f=>{ o[f]=Array.isArray(p[f])?p[f].slice():defaultDict()[f]; });
   if(Array.isArray(p._columns)) o._columns=JSON.parse(JSON.stringify(p._columns));
+  if(p._kind) o._kind=p._kind;   /* 保留模版种类标记（如销量模版的 purchase） */
   return o;
 }
 
@@ -295,7 +320,10 @@ function loadProfiles(){
   /* 补齐内置模版（缺列定义时补上） */
   Object.keys(BUILTIN_PROFILES).forEach(n=>{
     if(!PROFILES[n]) PROFILES[n]=cloneProfile(BUILTIN_PROFILES[n]);
-    else if(!Array.isArray(PROFILES[n]._columns)) PROFILES[n]._columns=JSON.parse(JSON.stringify(BUILTIN_PROFILES[n]._columns));
+    else{
+      if(!Array.isArray(PROFILES[n]._columns)) PROFILES[n]._columns=JSON.parse(JSON.stringify(BUILTIN_PROFILES[n]._columns));
+      if(BUILTIN_PROFILES[n]._kind && PROFILES[n]._kind!==BUILTIN_PROFILES[n]._kind) PROFILES[n]._kind=BUILTIN_PROFILES[n]._kind;
+    }
   });
   if(!PROFILES[CUR_PROFILE]) CUR_PROFILE=Object.keys(PROFILES)[0];
 }
@@ -352,6 +380,18 @@ function toNum(v){
   let n=Number(String(v).replace(/[^\d.\-]/g,""));
   return isNaN(n)?0:n;
 }
+/* 采购销量模版：型号派生（取物料描述开头型号段，统一 W- 前缀） */
+function deriveModel(v){
+  const s=String(v==null?"":v).trim();
+  const m=s.match(/^(?:W-)?([A-Z]{2,4}-\d{3,5}[A-Z]?|[A-Z]\d[A-Z]|\d{4})/);
+  return m?("W-"+m[1]):"";
+}
+/* 四舍五入取整（.5 进位，与 Excel ROUND 一致） */
+function roundInt(v){
+  const n=toNum(v);
+  return Math.floor(n+0.5);
+}
+function isPurchaseProfile(){ return (PROFILES[CUR_PROFILE]||{})._kind==="purchase"; }
 function cellText(v){
   if(v===null||v===undefined) return "";
   if(v instanceof Date) return v.getFullYear()+"-"+pad2(v.getMonth()+1)+"-"+pad2(v.getDate());
@@ -420,12 +460,14 @@ function mapFields(headerRow){
   return map;
 }
 function classify(map){
+  if(isPurchaseProfile()) return "complaint";   /* 销量模版走明细+汇总输出路径 */
   const hasDefect = map.defect!==undefined || map.point!==undefined || map.duty!==undefined;
   const hasSales  = map.amount!==undefined || map.price!==undefined || map.store!==undefined;
   if(hasDefect) return "complaint";
   if(hasSales)  return "sales";
   return "generic";
 }
+function kindLabel(){ return isPurchaseProfile()?"销量":"客诉"; }
 
 /* ================= 状态 ================= */
 const state={files:[]};
@@ -533,8 +575,16 @@ function extractRecords(sh){
     rec._sheet=sh.sheetName;
     rec._extra=extras.map(ci=>({h:cellText(sh.headerRow[ci])||("第"+(ci+1)+"列"),v:cellText(r[ci])}));
 
+    /* 销量模版：型号从物料描述派生(W-)，销量取整；仅月份无法识别时隔离 */
+    if(isPurchaseProfile()){
+      rec.ue=deriveModel(rec.ue);
+      if(rec.qty!==undefined) rec.qty=roundInt(rec.qty);
+      rec.channel=rec.channel!==undefined?rec.channel:"";
+    }
     let bad=false,reason="";
-    if(type==="complaint"){
+    if(isPurchaseProfile()){
+      if(!isRealMonth(rec._month)){ bad=true; reason="过帐日期无法识别"; }
+    }else if(type==="complaint"){
       const q=rec.qty!==undefined?toNum(rec.qty):null;
       const hasClass=cellText(rec.defect)||cellText(rec.point)||cellText(rec.duty);
       const ueOk=looksLikeCode(rec.ue);
@@ -595,9 +645,9 @@ function buildWorkbook(complaintRecs,salesRecs,genericSheets,suspects){
       });
       aoa.push(row.concat(extraVals(r,eh)));
     });
-    XLSX.utils.book_append_sheet(wb,XLSX.utils.aoa_to_sheet(aoa),"客诉明细");
+    XLSX.utils.book_append_sheet(wb,XLSX.utils.aoa_to_sheet(aoa),kindLabel()+"明细");
 
-    const sum=[["客诉汇总（模版："+CUR_PROFILE+"）"],[]];
+    const sum=[[kindLabel()+"汇总（模版："+CUR_PROFILE+"）"],[]];
     /* 按月份（按时间升序） */
     sum.push(["按月份","记录数","数量合计"]);
     const mm=new Map();
@@ -608,12 +658,12 @@ function buildWorkbook(complaintRecs,salesRecs,genericSheets,suspects){
     [...mm.entries()].sort((a,b)=>String(a[0]).localeCompare(String(b[0]))).forEach(([k,v])=>sum.push([k,v.count,v.sum]));
     sum.push(["合计",complaintRecs.length,complaintRecs.reduce((s,r)=>s+toNum(r.qty),0)]);
     /* 维度列：供应商 / 大类 / 型号 / 责任 / 部件 / 问题点 等 */
-    cols.filter(c=>["supplier","defect","ue","duty","part","point","sku","store","market"].indexOf(c.key)>=0).forEach(c=>{
+    cols.filter(c=>["supplier","defect","ue","duty","part","point","sku","store","market","channel"].indexOf(c.key)>=0).forEach(c=>{
       sum.push([]);
       sum.push(["按"+c.label,"记录数","数量合计"]);
       aggBy(complaintRecs,r=>cellText(r[c.key]),r=>toNum(r.qty)).forEach(([k,v])=>sum.push([k,v.count,v.sum]));
     });
-    XLSX.utils.book_append_sheet(wb,XLSX.utils.aoa_to_sheet(sum),"客诉汇总");
+    XLSX.utils.book_append_sheet(wb,XLSX.utils.aoa_to_sheet(sum),kindLabel()+"汇总");
   }
 
   /* ---------- 销量 ---------- */
@@ -836,14 +886,14 @@ function buildStyledWorkbook(complaintRecs,salesRecs,genericSheets,suspects){
       return cellText(r[c.key]);
     }).concat(extraValsFrom(r,eh)));
     const centerCols=cols.map((c,i)=>(c.key==="month"||c.key==="qty"||c.key==="days"||c.key==="sku")?i:-1).filter(i=>i>=0);
-    const ws=wb.addWorksheet("客诉明细",{properties:{defaultRowHeight:18}});
-    renderTable(ws,{title:"客诉明细（"+CUR_PROFILE+"）· 共 "+rows.length+" 条",header:header,rows:rows,centerCols:centerCols,widths:autoWidths(header,rows)});
+    const ws=wb.addWorksheet(kindLabel()+"明细",{properties:{defaultRowHeight:18}});
+    renderTable(ws,{title:kindLabel()+"明细（"+CUR_PROFILE+"）· 共 "+rows.length+" 条",header:header,rows:rows,centerCols:centerCols,widths:autoWidths(header,rows)});
 
-    const ws2=wb.addWorksheet("客诉汇总",{properties:{defaultRowHeight:18}});
+    const ws2=wb.addWorksheet(kindLabel()+"汇总",{properties:{defaultRowHeight:18}});
     ws2.columns=[{width:26},{width:12},{width:14}];
     ws2.mergeCells(1,1,1,3);
     const t=ws2.getCell(1,1);
-    t.value="客诉汇总（"+CUR_PROFILE+"）";
+    t.value=kindLabel()+"汇总（"+CUR_PROFILE+"）";
     t.font={bold:true,size:14,color:{argb:STYLE.brandDark}};
     t.alignment={vertical:"middle",horizontal:"left"};
     ws2.getRow(1).height=28;
@@ -853,7 +903,7 @@ function buildStyledWorkbook(complaintRecs,salesRecs,genericSheets,suspects){
       rows:mm.map(([k,v])=>[k,v.count,v.sum]),
       total:["合计",complaintRecs.length,complaintRecs.reduce((s,r)=>s+toNum(r.qty),0)]});
     let n=0;
-    cols.filter(c=>["supplier","defect","ue","duty","part","point","sku","store","market"].indexOf(c.key)>=0).forEach(c=>{
+    cols.filter(c=>["supplier","defect","ue","duty","part","point","sku","store","market","channel"].indexOf(c.key)>=0).forEach(c=>{
       const ent=aggBy(complaintRecs,r=>cellText(r[c.key]),r=>toNum(r.qty));
       const rows2=ent.map(([k,v])=>[k,v.count,v.sum]);
       const total2=["合计",rows2.reduce((s,x)=>s+x[1],0),rows2.reduce((s,x)=>s+x[2],0)];
@@ -951,7 +1001,7 @@ function ensureExcelJS(){
 }
 function outName(){
   const d=new Date();
-  return "整理结果_美化版_"+d.getFullYear()+pad2(d.getMonth()+1)+pad2(d.getDate())+"_"+
+  return "整理结果_"+d.getFullYear()+pad2(d.getMonth()+1)+pad2(d.getDate())+"_"+
     pad2(d.getHours())+pad2(d.getMinutes())+".xlsx";
 }
 function downloadBlob(buf,name){
